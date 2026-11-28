@@ -126,8 +126,8 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
             "SM100/SM103 or SAIL (PPU) sm89+."
         )
 
-    # The FP8-compute five-in-one is a PPU-only kernel variant and only
-    # exists for the MegaAttention decode path.  Fail at startup rather than
+    # The FP8-compute five-in-one is a PPU-only kernel variant that exists for
+    # the MegaAttention decode and prefill paths.  Fail at startup rather than
     # silently measuring the BF16 kernel.
     if getattr(cfg, "dsv4_mega_fp8_q", False):
         from sglang.srt.utils.common import is_sail

@@ -124,5 +124,8 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             attn_sink=attn_sink,
             topk_length=topk_length,
             use_legacy=not self._swa_interleaved,
+            # The same switch the decode five-in-one uses: the E4M3 kernel
+            # variant with Q quantized after RoPE (wired from --dsv4-mega-fp8-q).
+            fp8_compute=self.mega_fp8_q,
         )
         return data, scale
