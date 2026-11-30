@@ -231,8 +231,16 @@ def flash_mla_mega_prefill(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
+    fp8_compute: bool = False,
 ) -> Tuple[torch.Tensor, ...]:
-    """MegaAttention prefill over a bf16 ``kv``: (out_fp8, out_sf, max_logits, lse)."""
+    """MegaAttention prefill over a bf16 ``kv``: (out_fp8, out_sf, max_logits, lse).
+
+    fp8_compute runs the five-in-one's GEMMs on the PPU1.5
+    E4M3xE4M3->F32 atom instead of the BF16 atom; Q is quantized to E4M3
+    after RoPE and the bf16 workspace is quantized to E4M3 inside the call
+    (the same deployment cost the sparse q8 prefill pays).  Kernel selection
+    only -- same params, same output contract.
+    """
     if _mega_import_error is not None:
         raise _MEGA_IMPORT_ERROR from _mega_import_error
     return _mega.prefill(
@@ -247,6 +255,7 @@ def flash_mla_mega_prefill(
         topk_length=topk_length,
         enable_q_norm=enable_q_norm,
         rms_norm_eps=rms_norm_eps,
+        fp8_compute=fp8_compute,
         **_MEGA_FIXED_PARAMS,
         # The PPU MegaAttention has a single kernel set and no ``use_legacy``.
         **_filter_kwargs(_mega.prefill, {"use_legacy": use_legacy}),
@@ -269,8 +278,14 @@ def flash_mla_mega_decode(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
+    fp8_compute: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse)."""
+    """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse).
+
+    fp8_compute runs the five-in-one's GEMMs on the PPU1.5
+    E4M3xE4M3->F32 atom instead of the BF16 atom; Q is quantized to E4M3 after
+    RoPE.  Kernel selection only -- same params, same launcher, same grid.
+    """
     if _mega_import_error is not None:
         raise _MEGA_IMPORT_ERROR from _mega_import_error
     return _mega.decode(
@@ -288,6 +303,7 @@ def flash_mla_mega_decode(
         extra_topk_length=extra_topk_length,
         enable_q_norm=enable_q_norm,
         rms_norm_eps=rms_norm_eps,
+        fp8_compute=fp8_compute,
         **_MEGA_FIXED_PARAMS,
         # The PPU MegaAttention has a single kernel set and no ``use_legacy``.
         **_filter_kwargs(_mega.decode, {"use_legacy": use_legacy}),
