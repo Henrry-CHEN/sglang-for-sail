@@ -177,6 +177,142 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self, tree_cache, num_mixed_decode_tokens=num_mixed_decode_tokens
         )
 
+    def max_new_tokens_for_memory(
+        self,
+        input_tokens: int,
+        max_new_tokens: int,
+        *,
+        token_capacity: int,
+        sliding_window_size: int | None,
+        chunk_size: int | None,
+        prefill_retire_lag: int,
+        eviction_interval: int,
+        checkpoint_interval: int = 0,
+        decode_retire_lag: int = 0,
+        chunk_align: int | None = None,
+        allow_cached_prefill: bool = False,
+    ) -> int | None:
+        full_limit = super().max_new_tokens_for_memory(
+            input_tokens,
+            max_new_tokens,
+            token_capacity=token_capacity,
+            sliding_window_size=sliding_window_size,
+            chunk_size=chunk_size,
+            prefill_retire_lag=prefill_retire_lag,
+            eviction_interval=eviction_interval,
+            checkpoint_interval=checkpoint_interval,
+            decode_retire_lag=decode_retire_lag,
+            chunk_align=chunk_align,
+            allow_cached_prefill=allow_cached_prefill,
+        )
+        if (
+            full_limit is None
+            or type(self) is not SWATokenToKVPoolAllocator
+            or self.swa_req_ring
+        ):
+            return full_limit
+
+        from sglang.srt.layers.cp.base import is_cp_sharded_padded
+        from sglang.srt.layers.cp.utils import (
+            from_cp_sharded,
+            get_cp_sharded_padded_allocation_tokens,
+        )
+        from sglang.srt.mem_cache.kv.alloc.demand import (
+            request_demand,
+            smallest_admissible_chunk,
+        )
+        from sglang.srt.mem_cache.prefill_budget import (
+            estimate_swa_kv_tokens,
+            paged_swa_chunk_capacity,
+        )
+
+        page = self.page_size
+        # For regular requests, the prefix match determines the actual
+        # uncached extension. Only cold warmup has a known zero prefix.
+        extend = 0 if allow_cached_prefill else input_tokens
+        capacity = self.size_swa
+        cp_padded = is_cp_sharded_padded()
+        if cp_padded:
+            page = from_cp_sharded(page)
+            capacity = from_cp_sharded(capacity)
+            extend = get_cp_sharded_padded_allocation_tokens(extend, prefix_tokens=0)
+        paged_extend = -(-extend // page) * page
+        chunk_limit = chunk_size if chunk_size and chunk_size > 0 else None
+        min_chunk = smallest_admissible_chunk(chunk_limit, page, chunk_align)
+
+        # Admission prices the first chunk, but a continuation always needs
+        # one free page. If the prompt cannot finish without recycling pages,
+        # check its prefill high-water mark before clipping the output budget.
+        # Online prefix-aware admission has extend == 0 and skips this check.
+        if not allow_cached_prefill and chunk_limit and paged_extend > capacity - page:
+            if (
+                sliding_window_size is not None
+                and sliding_window_size > 0
+                and prefill_retire_lag == chunk_limit
+                and not checkpoint_interval
+                and not cp_padded
+                and min_chunk == page
+                and chunk_limit % page == 0
+            ):
+                # Non-sharing overlap selects the next chunk *before* evicting
+                # behind the previous one. Until the first page can be freed,
+                # chunks are full or exhaust usable space. At the first full
+                # boundary beyond the retained rows, one more page can start
+                # a shorter chunk; each such step frees space for the next.
+                lagged_window = sliding_window_size + prefill_retire_lag
+                retained = -(-lagged_window // page) * page
+                first_release = (retained // chunk_limit + 1) * chunk_limit
+                peak = first_release + page + page  # next step + reserved page
+            else:
+                # Other storage/grids use the shared conservative high-water
+                # bound; do not assume every later chunk will stay small.
+                window = BaseSWAKVPool.WINDOW_SUB_POOL
+                peak = request_demand(
+                    extend,
+                    0,  # prefill only; fits() still prices the output/handoff
+                    windows={window: sliding_window_size},
+                    page_size=page,
+                    prefill_retire_lag=prefill_retire_lag,
+                    eviction_interval=eviction_interval,
+                    checkpoint_interval=checkpoint_interval,
+                    chunk_size=chunk_limit,
+                ).window_tokens[window]
+            if peak > capacity:
+                return None
+
+        def reserve(rows, new_tokens, limit=None):
+            return estimate_swa_kv_tokens(
+                rows,
+                new_tokens,
+                sliding_window_size=sliding_window_size,
+                page_size=page,
+                allocation_limit=limit,
+            )
+
+        def fits(new_tokens):
+            needed = reserve(paged_extend, new_tokens, chunk_limit)
+            if needed < capacity:
+                return True
+            if not min_chunk:
+                return False
+            cap = paged_swa_chunk_capacity(
+                capacity, reserve(0, new_tokens), page, prefix_tokens=0
+            )
+            return cap >= min_chunk
+
+        if fits(full_limit):
+            return full_limit
+        if not fits(0):
+            return None
+        low, high = 0, full_limit
+        while low < high:
+            mid = (low + high + 1) // 2
+            if fits(mid):
+                low = mid
+            else:
+                high = mid - 1
+        return low
+
     def window_pool_names(self):
         from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 
