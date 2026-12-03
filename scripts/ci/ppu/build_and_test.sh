@@ -172,5 +172,5 @@ else
     python3 "$repo/test/run_suite.py" --hw ppu --suite extra-test-1-gpu-ppu --timeout-per-file 1200 \
         2>&1 | tee "$artifacts/sanity.log"
     # Require the complete registered extra-test-1-gpu-ppu suite.
-    grep -Fxq 'Test Summary: 20/20 passed' "$artifacts/sanity.log"
+    grep -Fxq 'Test Summary: 26/26 passed' "$artifacts/sanity.log"
 fi
