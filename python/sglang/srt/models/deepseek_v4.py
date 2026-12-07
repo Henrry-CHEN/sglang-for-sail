@@ -1591,6 +1591,7 @@ class MQALayer(MqaAttentionBase):
         self.mega_wo_a = None
         self.mega_wo_a_recipe = (1, 1, 32)
         self.mega_wq_b_permuted = False
+        self.register_buffer("_qkv_packet_to_projected", None, persistent=False)
         # The DeepGEMM MXFP8-pair input is a Blackwell path; PPU MegaAttention
         # feeds wo_a with per-token fp8 and keeps wo_b on its bf16 input.
         if self.use_mega_attention and not _is_sail:
@@ -1679,6 +1680,21 @@ class MQALayer(MqaAttentionBase):
                 param.data.copy_(interleave_query_rows(param.data, self.n_local_heads))
             self.mega_wq_b_permuted = True
             self._prepare_native_q_projection()
+            if (
+                self.fuse_wqa_wkv
+                and self.n_local_heads == 64
+                and self.attn_tp_size == 1
+                and envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
+                and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
+                and not self.q_head_norm
+            ):
+                from sglang.srt.layers.ppu_dsv41_qkv import (
+                    get_uniform_qkv,
+                    pack_indexer_q_b,
+                )
+
+                if get_uniform_qkv() is not None:
+                    pack_indexer_q_b(self)
         G, R = self.n_local_groups, self.o_lora_rank
         if _is_sail:
             # PPU DeepGEMM has no per-32 UE8M0 einsum, so MegaAttention emits one
@@ -1764,6 +1780,20 @@ class MQALayer(MqaAttentionBase):
         prepare = getattr(deep_gemm, "prepare_q_b_packet_weights", None)
         project = getattr(deep_gemm, "fp8_gemm_nt_q_b", None)
         if prepare is not None and project is not None:
+            if envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get() and callable(
+                getattr(
+                    getattr(deep_gemm, "experimental", None),
+                    "v41f_qkv_lora_uniform_fp8",
+                    None,
+                )
+            ):
+                from deep_gemm.q_b import q_b_packet_permutation
+
+                # Keep one weight representation. If QKV uses the generic Q-B
+                # projector, restore the MegaAttention order on its small output.
+                self._qkv_packet_to_projected = q_b_packet_permutation(
+                    layer.weight.device
+                ).argsort()
             # Both BF16 and rotated E4M3 projectors consume this one weight
             # representation. Transposition during quant-method setup is a view.
             weight, scale = prepare(layer.weight.data, layer.weight_scale.data)
@@ -3190,7 +3220,53 @@ class MQALayer(MqaAttentionBase):
             self._local_attn_sink(kernel_num_heads) if not _is_sail else self.attn_sink
         )
 
-        if enable_multi_stream:
+        qkv = None
+        if (
+            _is_sail
+            and self.use_mega_attention
+            and envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
+            and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
+            and not envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get()
+            and not unified
+            and not is_cp_active(forward_batch)
+            and not is_in_breakable_cuda_graph()
+            and not in_replay_tail_graph()
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+            from sglang.srt.layers.ppu_dsv41_qkv import try_project
+
+            if not (
+                is_batch_invariant_mode_enabled()
+                or get_exec().deterministic.enable_deterministic_inference
+            ):
+                qkv = try_project(
+                    self,
+                    x,
+                    x_quant,
+                    positions,
+                    forward_batch,
+                    attn_backend,
+                    get_token_to_kv_pool(),
+                )
+
+        if qkv is not None:
+            q, projected_index_q = qkv
+            kv = None
+            if self.compressor is not None or projected_index_q is not None:
+                attn_backend.forward_low_ratio_sources(
+                    layer=self,
+                    x=x,
+                    q_lora=None,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    run_indexer=projected_index_q is not None,
+                    projected_index_q=projected_index_q,
+                )
+        elif enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.
             if _is_hip:
