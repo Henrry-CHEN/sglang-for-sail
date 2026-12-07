@@ -4240,6 +4240,7 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
                 skip_shared_experts=transport.do_shared_local,
                 return_moe_output=transport.return_moe_output,
                 leave_output_sum=True,
+                defer_mhc_add=transport.defer_mhc_add,
             )
             return output.finish(hidden_states)
 
@@ -4670,7 +4671,8 @@ class DeepseekV4Model(nn.Module):
                         for i in range(self.start_layer, prefetch_end)
                     ]
                     if any(
-                        layer is not None and getattr(layer.embed, "_host_opt", None) is not None
+                        layer is not None
+                        and getattr(layer.embed, "_host_opt", None) is not None
                         for layer in engrams
                     ):
                         from sglang.srt.layers.engram_host import (

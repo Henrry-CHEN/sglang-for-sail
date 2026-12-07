@@ -48,6 +48,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.moe.mega_moe import MhcExpertPair
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
     deepgemm_mxfp8_linear_input,
@@ -770,9 +771,8 @@ def _can_use_mega_mhc(
             and local_extend
             and can_use_mega_mhc_prefill(forward_batch)
         )
-    return (
-        (local_extend and can_use_mega_mhc_prefill(forward_batch))
-        or (get_platform().is_sail and can_use_mega_mhc_decode(forward_batch))
+    return (local_extend and can_use_mega_mhc_prefill(forward_batch)) or (
+        get_platform().is_sail and can_use_mega_mhc_decode(forward_batch)
     )
 
 
@@ -790,7 +790,7 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
 
 def _post_fusion(
     hc: HcSubLayer,
-    y: torch.Tensor,
+    y: Union[torch.Tensor, MhcExpertPair],
     residual: torch.Tensor,
     coefficients: HcTriplet,
     next: Optional[HcNextBoundary],
@@ -801,6 +801,9 @@ def _post_fusion(
     combine computes itself."""
     cfg = hc.cfg
     pre, post_mix, comb = coefficients
+    shared = None
+    if isinstance(y, MhcExpertPair):
+        y, shared = y
     token_fp8 = (
         next is not None
         and (next.accepts_token_fp8 or next.accepts_shared_token_fp8)
@@ -817,9 +820,7 @@ def _post_fusion(
         and _can_use_mega_mhc(cfg, forward_batch, local_extend=next.extend)
         and (
             not next.hc.cfg.cp_prefill
-            or _can_use_mega_mhc(
-                next.hc.cfg, forward_batch, local_extend=next.extend
-            )
+            or _can_use_mega_mhc(next.hc.cfg, forward_batch, local_extend=next.extend)
         )
         and y.shape[0] > 0
     ):
@@ -856,6 +857,7 @@ def _post_fusion(
             y_gemm_sf=y_sf,
             moe_input=None if moe_input is None else moe_input.views(),
             y_token_sf=y_token_sf,
+            shared_expert=shared,
         )
         if result is not None:
             updated, normalized, stats = result
@@ -883,6 +885,8 @@ def _post_fusion(
             if moe_input is not None:
                 moe_input.mark(normalized)
             return HcState(updated, pre, HcNormed(normalized), stats)
+    if shared is not None:
+        y.add_(shared)
     if (
         next is not None
         and next.norm_fusable
@@ -976,7 +980,7 @@ def run_attn_post(
 
 def run_moe_post(
     hc: HcSubLayer,
-    out: Union[torch.Tensor, MoEOutput],
+    out: Union[torch.Tensor, MoEOutput, MhcExpertPair],
     residual: torch.Tensor,
     *,
     stats_stream: Optional[torch.cuda.Stream],
