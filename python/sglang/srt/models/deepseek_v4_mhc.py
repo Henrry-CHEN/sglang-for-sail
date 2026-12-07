@@ -56,6 +56,7 @@ from sglang.srt.layers.quantization.mxfp8_input import (
     deepgemm_pair_takes_flashinfer,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import compile_in_capture_mode
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
@@ -390,13 +391,22 @@ def make_boundary(
 # ---------------------------------------------------------------------------
 
 
+def supports_sail_decode_stats() -> bool:
+    platform = get_platform()
+    return platform.is_sail and platform.device_sm == 89
+
+
 def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor):
     if not cfg.pre_from_prev:
         return False
     decode_like = forward_batch.forward_mode.is_decode() or (
         forward_batch.forward_mode.is_target_verify() and x.shape[0] > 0
     )
-    return decode_like and (
+    if not decode_like or (
+        supports_sail_decode_stats() and is_in_prefill_graph_scope()
+    ):
+        return False
+    return (
         not get_platform().is_sm90
         or x.shape[0] == 1
         or (forward_batch.forward_mode.is_decode() and 1 < x.shape[0] <= 64)
@@ -404,21 +414,27 @@ def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor
 
 
 def mix_stats(
-    hc: HcSubLayer, x: torch.Tensor, stats_stream: Optional[torch.cuda.Stream] = None
+    hc: HcSubLayer,
+    x: torch.Tensor,
+    stats_stream: Optional[torch.cuda.Stream] = None,
+    *,
+    forward_mode: Optional[ForwardMode] = None,
 ) -> HcTriplet:
     """Predict the triplet on the caller's stream or the stats stream."""
     if stats_stream is None:
-        return _mix_stats_impl(hc, x)
+        return _mix_stats_impl(hc, x, forward_mode=forward_mode)
     main_stream = torch.cuda.current_stream()
     x.record_stream(stats_stream)
     with torch.cuda.stream(stats_stream):
-        coefficients = _mix_stats_impl(hc, x)
+        coefficients = _mix_stats_impl(hc, x, forward_mode=forward_mode)
     for coefficient in coefficients:
         coefficient.record_stream(main_stream)
     return coefficients
 
 
-def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
+def _mix_stats_impl(
+    hc: HcSubLayer, x: torch.Tensor, *, forward_mode: Optional[ForwardMode] = None
+) -> HcTriplet:
     from sglang.kernels.ops.layernorm.mhc import (
         hc_mix_stats,
         hc_mix_stats_sinkhorn,
@@ -778,14 +794,24 @@ def _compute_triplet(
     residual: torch.Tensor,
     stats_stream: Optional[torch.cuda.Stream],
     precomputed: Optional[HcTriplet] = None,
+    forward_batch: Optional[ForwardBatch] = None,
 ) -> HcTriplet:
     """Issue the triplet (on the side stream, beside the sublayer) and join before
     the post reads it."""
     run_deferred_attn_stats_fork()
-    if precomputed is not None:
-        return precomputed
-    coefficients = mix_stats(hc, residual, stats_stream)
+    coefficients = precomputed
+    if coefficients is None:
+        coefficients = mix_stats(
+            hc,
+            residual,
+            stats_stream,
+            forward_mode=forward_batch.forward_mode
+            if forward_batch is not None
+            else None,
+        )
     if stats_stream is not None:
+        # Join a stream already forked by the read even when reusing coefficients.
+        # SM100 CUDA Graph capture validation is still pending.
         torch.cuda.current_stream().wait_stream(stats_stream)
     return coefficients
 
@@ -995,7 +1021,9 @@ def run_attn_post(
         )
 
         assert next is not None
-        pre, post_mix, comb = _compute_triplet(hc, residual, stats_stream, precomputed)
+        pre, post_mix, comb = _compute_triplet(
+            hc, residual, stats_stream, precomputed, forward_batch
+        )
         _, updated, normalized = all_reduce_mhc_post_combine_norm(
             out.partial,
             residual,
@@ -1007,7 +1035,9 @@ def run_attn_post(
             world_size=world_size,
         )
         return HcState(updated, pre, HcNormed(normalized))
-    coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
+    coefficients = _compute_triplet(
+        hc, residual, stats_stream, precomputed, forward_batch
+    )
     return _post_fusion(hc, out, residual, coefficients, next, forward_batch)
 
 
@@ -1037,7 +1067,9 @@ def run_moe_post(
         # [T x top_k (padded)] view and overstates the plane load by ~6x.
         and can_fuse_all_reduce(out.routed.expert_weights.shape[0], hc.cfg.hidden)
     ):
-        pre, post_mix, comb = _compute_triplet(hc, residual, stats_stream, precomputed)
+        pre, post_mix, comb = _compute_triplet(
+            hc, residual, stats_stream, precomputed, forward_batch
+        )
         args = (
             out.routed.gemm2_out,
             out.routed.expanded_idx_to_permuted_idx,
@@ -1091,5 +1123,7 @@ def run_moe_post(
             and should_add_replicated_moe_output()
         ):
             out += pieces.shared
-    coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
+    coefficients = _compute_triplet(
+        hc, residual, stats_stream, precomputed, forward_batch
+    )
     return _post_fusion(hc, out, residual, coefficients, next, forward_batch)

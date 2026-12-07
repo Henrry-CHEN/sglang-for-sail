@@ -1,8 +1,8 @@
 """AST-isolated CPU dispatch/state regressions for shifted MegaMHC.
 
 Execute the actual HcState and pre/post orchestration, with tensor/kernel and
-msgspec dependencies stubbed. This is not numerical or accelerator acceptance.
-Hardware acceptance tests live in test_dsv41_mega_mhc_ppu.py.
+msgspec dependencies stubbed. Hardware acceptance tests live in
+test/ppu/unit/test_dsv41_mega_mhc_ppu.py.
 """
 
 import ast
@@ -20,10 +20,15 @@ from types import MethodType, ModuleType, SimpleNamespace
 from typing import NamedTuple, Tuple
 from unittest.mock import Mock, patch
 
-SRC = Path(__file__).resolve().parents[3] / "python/sglang"
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
+
+SRC = Path(__file__).resolve().parents[4] / "python/sglang"
 ADAPTER = SRC / "kernels/ops/layernorm/mhc_mega.py"
 MODEL = SRC / "srt/models/deepseek_v4.py"
 MHC = SRC / "srt/models/deepseek_v4_mhc.py"
+BOUNDARY = SRC / "srt/models/deepseek_v4_boundary.py"
 PLATFORM_STAGE = SRC / "srt/models/deepseek_v4_platform_stage.py"
 BOUNDARY = SRC / "srt/models/deepseek_v4_boundary.py"
 MEGA_MOE = SRC / "srt/layers/moe/mega_moe.py"
@@ -458,6 +463,7 @@ def mhc_namespace(namespace):
             "post",
             "mix_stats",
             "fork_stats_stream",
+            "supports_sail_decode_stats",
             "use_stats_stream",
             "_compute_triplet",
             "_can_use_mega_mhc",
@@ -481,7 +487,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             self.hc.norm, accepts_mxfp8=False, hc=self.hc, extend=True
         )
         self.mix = Mock(
-            side_effect=lambda hc, residual: tuple(inputs(residual.shape[0])[2:5])
+            side_effect=lambda hc, residual, **_: tuple(inputs(residual.shape[0])[2:5])
         )
         self.ns["_mix_stats_impl"] = self.mix
         kernels = ModuleType("sglang.kernels.ops.layernorm.mhc")
@@ -747,6 +753,70 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                 finally:
                     self.ns["get_platform"] = orig_get_platform
 
+    def test_precomputed_stats_join_deferred_stream(self):
+        args = inputs()
+        precomputed = tuple(args[2:5])
+        stats_stream = object()
+        events = []
+        self.ns["run_deferred_attn_stats_fork"] = lambda: events.append("fork")
+        self.ns["torch"].cuda = SimpleNamespace(
+            current_stream=lambda: SimpleNamespace(
+                wait_stream=lambda stream: events.append(stream)
+            )
+        )
+
+        coefficients = self.ns["_compute_triplet"](
+            self.hc, args[1], stats_stream, precomputed
+        )
+
+        self.assertIs(coefficients, precomputed)
+        self.mix.assert_not_called()
+        self.assertEqual(events, ["fork", stats_stream])
+
+    def test_read_forks_only_for_independent_stats(self):
+        args = inputs()
+        precomputed = tuple(args[2:5])
+        stats_stream = Mock()
+        self.ns["torch"].cuda = SimpleNamespace(current_stream=object)
+        self.ns["is_in_prefill_graph_scope"] = lambda: False
+        self.ns["mhc"] = SimpleNamespace(**self.ns)
+        load_definitions(BOUNDARY, ["ReadState"], self.ns)
+        read = load_method("HcReadCall", "read", self.ns, BOUNDARY)
+        call = SimpleNamespace(
+            attention=True,
+            batch=self.batch,
+            call=None,
+            layer=SimpleNamespace(
+                boundary_pre_from_prev=True,
+                hc_cfg=self.cfg,
+                hc_stats_stream=stats_stream,
+                attn_hc=self.hc,
+                self_attn=SimpleNamespace(
+                    use_mega_attention=False,
+                    accepts_mxfp8_swizzled_input=lambda: False,
+                ),
+            ),
+        )
+        self.batch.forward_mode.is_target_verify = lambda: True
+        for sm in (89, 100):
+            with self.subTest(sm=sm):
+                self.ns["get_platform"] = lambda sm=sm: SimpleNamespace(
+                    device_sm=sm, is_sail=sm == 89, is_sm90=False
+                )
+                for stats in (precomputed, None):
+                    stats_stream.reset_mock()
+                    residual = self.ns["HcState"](
+                        args[1], args[2], self.ns["HcNormed"](args[0]), stats
+                    )
+                    _, carry = read(call, residual, self.hc.norm)
+                    self.assertIs(carry.stats, stats)
+                    self.assertIs(
+                        carry.stats_stream, stats_stream if stats is None else None
+                    )
+                    self.assertEqual(
+                        stats_stream.wait_stream.call_count, int(stats is None)
+                    )
+
     def test_two_boundaries_use_hcstate_stats_once(self):
         namespace = self.ns
         layer = SimpleNamespace(
@@ -896,6 +966,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
 
     def test_decode_verify_boundaries_reuse_carried_pre_and_next_stats(self):
         env = self.ns["envs"].SGLANG_OPT_DSV41_MEGA_MHC_DECODE
+        self.next = self.next._replace(extend=False)
         self.batch.forward_mode.is_extend_without_speculative = lambda: False
         # The actual Decode and Target Verify boundaries are not local extends.
         self.next = self.next._replace(extend=False)
@@ -933,6 +1004,16 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                     self.assertIsNone(state.stats)
         self.backend.mega_mhc.assert_not_called()
         self.assertEqual(self.kernels.mhc_post.call_count, 4)
+    def test_verify_seam_follows_decode_flag(self):
+        self.next = self.next._replace(extend=False)
+        self.batch.forward_mode.is_extend_without_speculative = lambda: False
+        self.batch.forward_mode.is_target_verify = lambda: True
+        env = ENV_NS["envs"].SGLANG_OPT_DSV41_MEGA_MHC_DECODE
+        with env.override(False):
+            self.assertIsNone(self.boundary().stats)
+        with env.override(True):
+            self.assertIsNotNone(self.boundary().stats)
+        self.backend.mega_mhc.assert_called_once()
 
     def test_missing_api_and_decode_keep_original_state_chain(self):
         args = inputs()
