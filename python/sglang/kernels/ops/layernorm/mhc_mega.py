@@ -100,27 +100,6 @@ def _mega_mhc_supported() -> bool:
     return _mega_mhc_kernel() is not None
 
 
-@functools.cache
-def _supports_token_fp8_compat_binding() -> bool:
-    # pybind11 exposes keyword names in the callable's signature. Older wheels
-    # lack this keyword; do not discover support by attempting a kernel launch.
-    kernel = _mega_mhc_kernel()
-    signature = getattr(kernel, "__doc__", None) or ""
-    return "token_fp8_sglang_compat:" in signature
-
-
-def can_use_mega_mhc_token_fp8(forward_batch, rows: int) -> bool:
-    return (
-        rows in (24, 32)
-        and forward_batch is not None
-        and _is_sail
-        and envs.SGLANG_EXPERIMENT_PPU_DSV41_MHC_TOKEN_FP8.get()
-        and get_device_sm() == 89
-        and can_use_mega_mhc_decode(forward_batch)
-        and _supports_token_fp8_compat_binding()
-    )
-
-
 def mhc_mega_boundary(
     x,
     residual,
@@ -138,7 +117,6 @@ def mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
-    y_token_sf=None,
     *,
     out=None,
     shared_expert=None,
@@ -168,10 +146,6 @@ def mhc_mega_boundary(
         updated, normalized, next_pre, next_post, next_comb = out
     y_routed_sf = y_shared_sf = None
     shared_sf_block_m = 0
-    token_fp8_kwargs = {}
-    if y_token_sf is not None:
-        assert y_fp8 is not None and y_gemm_sf is None and moe_input is None
-        token_fp8_kwargs = dict(y_token_sf=y_token_sf, token_fp8_sglang_compat=True)
     if moe_input is not None:
         assert y_fp8 is None
         y_fp8, y_routed_sf, y_shared_sf, shared_sf_block_m = moe_input
@@ -205,7 +179,6 @@ def mhc_mega_boundary(
         y_routed_sf=y_routed_sf,
         y_shared_sf=y_shared_sf,
         shared_sf_block_m=shared_sf_block_m,
-        **token_fp8_kwargs,
         **({"shared_expert": shared_expert} if shared_expert is not None else {}),
     )
     return updated, normalized, (next_pre.squeeze(-1), next_post.squeeze(-1), next_comb)
@@ -228,7 +201,6 @@ def try_mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
-    y_token_sf=None,
     *,
     shared_expert=None,
 ):
@@ -289,6 +261,5 @@ def try_mhc_mega_boundary(
         y_fp8=y_fp8,
         y_gemm_sf=y_gemm_sf,
         moe_input=moe_input,
-        y_token_sf=y_token_sf,
         shared_expert=shared_expert,
     )

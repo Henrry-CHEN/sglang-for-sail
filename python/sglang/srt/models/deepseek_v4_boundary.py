@@ -198,10 +198,6 @@ class HcReadCall(HcRead):
             hc=hc,
             accepts_mxfp8_deepgemm=self.attention
             and self.layer.self_attn.accepts_deepgemm_mxfp8_input(),
-            accepts_token_fp8=self.attention
-            and self.layer.self_attn.accepts_ppu_mhc_token_fp8_input(),
-            accepts_shared_token_fp8=not self.attention
-            and mhc.accepts_shared_token_fp8(self.layer),
             mega_moe_input=(
                 None
                 if self.attention
@@ -240,16 +236,18 @@ class HcReadCall(HcRead):
                 mhc.defer_attn_stats_fork(stream)
             else:
                 mhc.fork_stats_stream(stream)
+            quantized = (
+                []
+                if self.attention and layer.self_attn.accepts_mxfp8_swizzled_input()
+                else None
+            )
             hc = layer.attn_hc if self.attention else layer.ffn_hc
-            if self.attention:
-                x, quantized = mhc.combine_attention(hc, residual, layer.self_attn)
-            else:
-                x, quantized = mhc.combine(hc, residual), None
+            x = mhc.combine(hc, residual, quantized)
             stats = residual.stats
             residual.release()
             return x, ReadState(
                 streams,
-                quantized=quantized,
+                quantized=quantized[0] if quantized else None,
                 stats=stats,
                 stats_stream=stream,
                 call=self.call,
