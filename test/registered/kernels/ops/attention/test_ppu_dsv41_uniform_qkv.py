@@ -20,7 +20,7 @@ register_ppu_ci(est_time=90, suite="extra-test-1-gpu-ppu")
 
 class TestPPUDSV41UniformQKV(unittest.TestCase):
     def test_uniform_cache_bytes_and_packet_order_after_graph_replay(self):
-        self._check_replay(8, with_indexer=False)
+        self._check_replay(256, with_indexer=False)
 
     def test_joint_indexer_q_at_verify_sizes(self):
         for rows in (32, 256):
@@ -31,15 +31,15 @@ class TestPPUDSV41UniformQKV(unittest.TestCase):
     def _check_replay(self, rows, *, with_indexer):
         if not is_sail() or torch.cuda.get_device_capability() != (8, 9):
             self.skipTest("requires PPU1.5")
-        if qkv.get_uniform_qkv() is None:
-            self.skipTest("requires DeepGEMM uniform QKV")
+        if qkv.get_uniform_qkv() is None or qkv.get_uniform_qkv(packet_weights=True) is None:
+            self.skipTest("requires DeepGEMM uniform QKV and packet Q-B")
         import deep_gemm
-        from deep_gemm.q_b import q_b_packet_permutation
 
         device = "cuda"
         page_size = 5
         d = torch.arange(5120, device=device)
-        x = ((d % 17 - 8) / 4).expand(rows, -1).contiguous().to(torch.bfloat16)
+        row = torch.arange(rows, device=device)
+        x = (((d[None, :] + row[:, None]) % 17 - 8) / 4).to(torch.bfloat16)
         values = x.to(torch.float8_e4m3fn)
         x_scale = torch.ones((rows, 1), device=device)
         x_quant = HcTokenFP8Input(values, x_scale, torch.bfloat16)
@@ -107,7 +107,6 @@ class TestPPUDSV41UniformQKV(unittest.TestCase):
             q_norm=SimpleNamespace(weight=q_norm),
             kv_norm=SimpleNamespace(weight=kv_norm),
             mega_cos_sin_cache=cos_sin,
-            _qkv_packet_to_projected=q_b_packet_permutation(values.device).argsort(),
         )
         pool = SimpleNamespace(
             uniform_fp8=True,
@@ -139,6 +138,8 @@ class TestPPUDSV41UniformQKV(unittest.TestCase):
             if with_indexer:
                 with patch.object(indexer.wq_b, "weight", index_b.clone().t()):
                     self.assertIsNone(run(), "unpacked/replaced weights must fall back")
+            with patch.object(qkv, "get_uniform_qkv", return_value=None):
+                self.assertIsNone(run(), "missing packet Q-B API must fall back")
             with patch.object(pool, "uniform_fp8", False):
                 self.assertIsNone(run(), "preserve non-uniform caches")
             graph = torch.cuda.CUDAGraph()
@@ -178,6 +179,7 @@ class TestPPUDSV41UniformQKV(unittest.TestCase):
                 if not with_indexer:
                     self.assertIsNone(actual_index)
                     continue
+                self.assertTrue(actual_index.is_contiguous())
                 torch.testing.assert_close(actual_index, expected_index, rtol=0, atol=0)
                 q_lora = projected[:, :1280].float()
                 q_lora *= torch.rsqrt(q_lora.square().mean(-1, keepdim=True) + attn.eps)

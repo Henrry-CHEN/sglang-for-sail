@@ -21,7 +21,12 @@ def _channel_weight(layer, rows, cols):
         return None
     # The channelwise quant-method stores a K,N transpose view.
     w, sf = layer.weight.t(), layer.weight_scale
-    if w.shape != (rows, cols) or not w.is_contiguous() or not sf.is_contiguous():
+    if (
+        w.shape != (rows, cols)
+        or sf.numel() != rows
+        or not w.is_contiguous()
+        or not sf.is_contiguous()
+    ):
         return None
     return w, sf.view(rows, 1)
 
@@ -104,15 +109,16 @@ def _combined_q_b(attn):
     return w.as_strided((n, _LORA), w.stride()), sf.as_strided((n, 1), sf.stride())
 
 
-def get_uniform_qkv():
+def get_uniform_qkv(*, packet_weights=False):
     try:
         import deep_gemm
     except ImportError:
         return None
 
-    api = getattr(
-        getattr(deep_gemm, "experimental", None), "v41f_qkv_lora_uniform_fp8", None
-    )
+    name = "v41f_qkv_lora_uniform_fp8"
+    if packet_weights:
+        name += "_packet_q_b"
+    api = getattr(getattr(deep_gemm, "experimental", None), name, None)
     return api if callable(api) else None
 
 
@@ -138,18 +144,17 @@ def try_project(attn, x, x_quant, positions, batch, attn_backend, pool):
 
     rows = x.shape[0]
     packet_weights = getattr(attn.wq_b, "mega_q_b_project", None) is not None
-    inverse = getattr(attn, "_qkv_packet_to_projected", None)
-    if packet_weights and (
-        inverse is None
-        # Keep the existing pre-rotated Q8 path when the backend can use it.
-        or attn_backend.native_q_projection_positions(
+    # Keep the existing pre-rotated Q8 path when the backend can use it.
+    if (
+        packet_weights
+        and attn_backend.native_q_projection_positions(
             batch, attn.layer_id, attn.compress_ratio, rows
         )
         is not None
     ):
         return None
 
-    api = get_uniform_qkv()
+    api = get_uniform_qkv(packet_weights=packet_weights)
     if api is None:
         return None
     a = _channel_weight(attn.wqkv_a, 1792, 5120)
@@ -220,7 +225,12 @@ def try_project(attn, x, x_quant, positions, batch, attn_backend, pool):
     if inputs is None:
         inputs = sglang_per_token_quant_fp8(x)
 
-    q = x.new_empty((rows, b[0].shape[0]))
+    q = x.new_empty((rows, _MAIN_Q if packet_weights else b[0].shape[0]))
+    index_q = None
+    output_kwargs = {}
+    if packet_weights and attn.indexer is not None:
+        index_q = x.new_empty((rows, _INDEX_Q))
+        output_kwargs["index_q"] = index_q
     api(
         inputs,
         a,
@@ -234,11 +244,10 @@ def try_project(attn, x, x_quant, positions, batch, attn_backend, pool):
         cache.view(-1, page_size, 1, 512),
         attn.eps,
         skip_slot_zero=True,
+        **output_kwargs,
     )
-    index_q = q[:, _MAIN_Q:] if attn.indexer is not None else None
-    main_q = q[:, :_MAIN_Q]
-    if packet_weights:
-        main_q = main_q.index_select(1, inverse)
-    else:
-        main_q = main_q.contiguous()
+    main_q = q
+    if not packet_weights and attn.indexer is not None:
+        index_q = q[:, _MAIN_Q:]
+        main_q = q[:, :_MAIN_Q].contiguous()
     return main_q.view(rows, 64, 512), index_q
