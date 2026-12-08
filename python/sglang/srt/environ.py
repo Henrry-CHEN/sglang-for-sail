@@ -598,7 +598,6 @@ class Envs:
     SGLANG_DSPARK_SIMULATE_FOLD = EnvBool(False)
     SGLANG_SIMULATE_UNIFORM_EXPERTS = EnvBool(False)
     SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS = EnvBool(False)
-    SGLANG_SIMULATE_PHYSICAL_EXPERTS = EnvBool(False)
     # Benchmark-only DeepInfer-style random physical routing inside PPU MegaGate.
     SGLANG_SIMULATE_MEGAGATE_RANDOM_EXPERTS = EnvBool(False)
 
