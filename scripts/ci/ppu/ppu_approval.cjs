@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // This module runs on a GitHub-hosted runner from the trusted workflow revision.
+const {hasSlashApproval, stillCurrent} = require("./ppu_slash_approval.cjs");
 
 const DENIED = Object.freeze({approved: false, sha: ""});
 const BOT_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\]$/;
@@ -69,7 +70,8 @@ async function approvedPullRequest(github, context, label, ref) {
   if (pr.state !== "open" || pr.draft || !isSha(pr.head.sha) ||
       pr.base.ref !== eventPR.base.ref || pr.head.sha !== eventPR.head.sha ||
       !pr.head.repo || pr.head.repo.id !== eventPR.head.repo?.id ||
-      !labels.has(label)) return DENIED;
+      !labels.has(label) ||
+      (label === "run-ci-cpu-unit" && !labels.has("run-ci"))) return DENIED;
 
   const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
     ...context.repo, issue_number: pr.number, per_page: 100,
@@ -102,11 +104,18 @@ async function approvedPullRequest(github, context, label, ref) {
     owner: pr.head.repo.owner.login, repo: pr.head.repo.name,
     ref: branchRef, direction: "desc", per_page: 1,
   });
-  if (change?.ref !== branchRef || change.after !== pr.head.sha ||
-      !(Date.parse(lastLabel.created_at) > Date.parse(change.timestamp))) return DENIED;
-  return await canWrite(github, context.repo, lastLabel.actor?.login)
-    ? {approved: true, sha: pr.head.sha}
-    : DENIED;
+  if (change?.ref !== branchRef || change.after !== pr.head.sha) return DENIED;
+  const pushedAt = Date.parse(change.timestamp);
+  if (!Number.isFinite(pushedAt)) return DENIED;
+  const manual = Date.parse(lastLabel.created_at) > pushedAt &&
+    await canWrite(github, context.repo, lastLabel.actor?.login);
+  if (!manual && !await hasSlashApproval(github, context.repo, pr, label, timeline, lastLabel, pushedAt, canWrite)) {
+    return DENIED;
+  }
+  if (label === "run-ci-ppu" && !await stillCurrent(github, context.repo, pr, label, lastLabel, change)) {
+    return DENIED;
+  }
+  return {approved: true, sha: pr.head.sha};
 }
 
 async function approvedTargetBranch(github, repo, branch) {
@@ -149,14 +158,18 @@ async function approvedCrossBranchTarget(github, repo, ref, workflowSha) {
     : DENIED;
 }
 
-async function resolve({github, context, label, ref = "", workflowSha = "", allowedDispatchBots = ""}) {
+async function resolve({
+  github, context, label, ref = "", workflowSha = "", allowedDispatchBots = "",
+  allowReleaseTarget = false,
+}) {
   const {owner, repo} = context.repo;
   if (owner.toLowerCase() !== "t-head" || repo.toLowerCase() !== "sglang-for-sail" ||
-      !["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode"].includes(label)) return DENIED;
+      !["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode", "run-ci-cpu-unit"].includes(label)) return DENIED;
 
   if (context.eventName === "pull_request_target") {
     return approvedPullRequest(github, context, label, ref);
   }
+  if (label === "run-ci-cpu-unit") return DENIED;
   if (!context.ref.startsWith("refs/heads/") || !isSha(context.sha)) return DENIED;
   const branch = context.ref.slice("refs/heads/".length);
   const ownRef = !ref || ref === context.sha || ref === context.ref || ref === branch;
@@ -183,6 +196,12 @@ async function resolve({github, context, label, ref = "", workflowSha = "", allo
       return target.approved && target.sha === context.sha
         ? {approved: true, sha: context.sha}
         : DENIED;
+    }
+    if (allowReleaseTarget && ["run-ci-ppu", "run-ci-ppu-multinode"].includes(label) &&
+        !actorAuth.isBot && !rerunnerIsBot) {
+      // A manual UT or Light Perf run can select an approved release head from
+      // a different workflow branch. Do not accept historical workflow SHAs here.
+      return approvedCrossBranchTarget(github, context.repo, ref);
     }
     if (!["main", "sail_ci_cd"].includes(branch)) return DENIED;
     const {data: repository} = await github.rest.repos.get(context.repo);
