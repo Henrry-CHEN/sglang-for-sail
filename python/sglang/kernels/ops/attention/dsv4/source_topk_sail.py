@@ -17,6 +17,7 @@ def _earlier_block_maxima(
     MAX_STRIDE: tl.constexpr,
     TILE: tl.constexpr,
     CLIP_COUNTS: tl.constexpr = True,
+    COMPUTE_MAXIMA: tl.constexpr = True,
 ):
     row, tile = tl.program_id(0), tl.program_id(1)
     length = tl.load(lengths + row)
@@ -25,7 +26,7 @@ def _earlier_block_maxima(
         tl.store(
             earlier_counts + row, tl.minimum(earlier, 16384) if CLIP_COUNTS else earlier
         )
-    if tile * TILE < earlier:
+    if COMPUTE_MAXIMA and tile * TILE < earlier:
         block = tile * TILE + tl.arange(0, TILE)
         columns = block[:, None] * 8 + tl.arange(0, 8)[None, :]
         x = tl.load(
@@ -165,6 +166,7 @@ def prepare_source_topk(
     *,
     publish_blocks: bool = True,
     ordered_blocks: bool = False,
+    block_maxima: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None
 ]:
@@ -175,6 +177,8 @@ def prepare_source_topk(
     The newest block is always appended and its final partial group is masked.
     Ordered blocks are emitted with INT32_MAX padding alongside matching physical IDs.
     With publish_blocks=False the final two results are None.
+    Supplied block maxima cover every block; lengths exclude the pinned newest block
+    from the earlier-block selection.
     """
     rows, width = scores.shape
     capacity = max(8, triton.cdiv((width - 1) // 8, 8) * 8)
@@ -183,17 +187,21 @@ def prepare_source_topk(
     )
     assert not ordered_blocks or (publish_blocks and width > 98304)
     peak_tile, gather_tile = 512, 64
-    maxima = scores.new_empty((rows, capacity))
+    maxima = (
+        scores.new_empty((rows, capacity)) if block_maxima is None else block_maxima
+    )
+    tiles = triton.cdiv(capacity, peak_tile) if block_maxima is None else 1
     earlier_counts = torch.empty_like(lengths)
-    _earlier_block_maxima[(rows, triton.cdiv(capacity, peak_tile))](
+    _earlier_block_maxima[(rows, tiles)](
         scores,
         lengths,
         maxima,
         earlier_counts,
         scores.stride(0),
-        capacity,
+        maxima.stride(0),
         peak_tile,
         not ordered_blocks,
+        block_maxima is None,
         num_warps=4,
     )
 
